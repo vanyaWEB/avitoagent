@@ -18,11 +18,9 @@ from aiogram.filters import Command
 load_dotenv()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
 AVITO_CLIENT_ID = os.getenv("AVITO_CLIENT_ID")
 AVITO_CLIENT_SECRET = os.getenv("AVITO_CLIENT_SECRET")
-AVITO_USER_ID = os.getenv("AVITO_USER_ID")  # строкой тоже норм
-
+AVITO_USER_ID = os.getenv("AVITO_USER_ID")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_ADMIN_ID = int(os.getenv("TELEGRAM_ADMIN_ID", "0"))
 
@@ -45,16 +43,17 @@ dp = Dispatcher()
 
 groq_client = Groq(api_key=GROQ_API_KEY)
 
+tg_loop = None  # event loop телеграм-бота
+
 # кэш токена Avito
 _avito_token = None
 _avito_token_expires_at = 0
 
-# состояние "ожидаем текст для ответа"
-pending_reply_chat_id = None  # чат Авито
-pending_reply_mode = None     # "manual_reply"
+pending_reply_chat_id = None
+pending_reply_mode = None
 
 
-# ------------------ БАЗА ДАННЫХ (SQLite) ------------------
+# ------------------ БАЗА ДАННЫХ ------------------
 
 def db_connect():
     return sqlite3.connect(DB_PATH)
@@ -64,7 +63,6 @@ def init_db():
     conn = db_connect()
     cur = conn.cursor()
 
-    # настройка режима: auto/manual/off
     cur.execute("""
     CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
@@ -72,7 +70,6 @@ def init_db():
     )
     """)
 
-    # коррекции (обучение на твоих ответах)
     cur.execute("""
     CREATE TABLE IF NOT EXISTS corrections (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,7 +78,6 @@ def init_db():
     )
     """)
 
-    # последние сообщения клиента по chat_id, чтобы связать с ручным ответом
     cur.execute("""
     CREATE TABLE IF NOT EXISTS last_messages (
         chat_id TEXT PRIMARY KEY,
@@ -92,7 +88,6 @@ def init_db():
     conn.commit()
     conn.close()
 
-    # по умолчанию режим AUTO
     if get_setting("mode") is None:
         set_setting("mode", "auto")
 
@@ -171,7 +166,7 @@ def get_avito_token():
     _avito_token = payload["access_token"]
     _avito_token_expires_at = now + int(payload.get("expires_in", 3600))
 
-    logging.info("Получен новый Avito access_token")
+    logging.info("Получен новый токен Avito")
     return _avito_token
 
 
@@ -183,280 +178,145 @@ def send_avito_message(chat_id: str, text: str):
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
-    body = {
-        "message": {
-            "text": text
-        }
-    }
+    body = {"message": {"text": text}}
 
     resp = requests.post(url, json=body, headers=headers, timeout=10)
     logging.info("Отправка в Авито: %s %s", resp.status_code, resp.text)
     resp.raise_for_status()
 
 
-# ------------------ GROQ / LLAMA-3.1 70B ------------------
+# ------------------ GROQ ------------------
 
 def detect_profile(item_title: str | None) -> str:
-    """
-    Примитивный выбор профиля:
-    - если в названии объявления есть 'бот', 'telegram', 'телеграм' → профиль 'bot_dev'
-    - иначе → 'tutor'
-    """
     if not item_title:
         return "tutor"
-
     t = item_title.lower()
-    if any(word in t for word in ["бот", "telegram", "телеграм", "tg", "чат-бот", "чат бот"]):
+    if any(w in t for w in ["бот", "telegram", "телеграм", "tg"]):
         return "bot_dev"
     return "tutor"
 
 
 def build_system_prompt(profile: str, corrections_text: str) -> str:
-    base = (
-        "Ты — ИИ-ассистент владельца объявлений на Авито. "
-        "Общайся дружески-деловым тоном, уважительно обращайся на 'Вы'. "
-        "Пиши коротко, понятно, живым человеческим языком — без канцелярита. "
-        "Используй уместные лёгкие смайлы (🙂😉👍), но очень умеренно. "
-        "Если сообщение клиента неясное — уточняй. "
-        "Всегда в конце ответа задавай 1–2 уточняющих вопроса (про цель, возраст, уровень, удобное время или задачу).\n\n"
-    )
+    base = ( "Ты — ИИ-ассистент владельца объявлений на Авито. " "Общайся дружески-деловым тоном, уважительно обращайся на 'Вы'. " "Пиши коротко, понятно, живым человеческим языком — без канцелярита. " "Используй уместные лёгкие смайлы (🙂😉👍), но очень умеренно. " "Если сообщение клиента неясное — уточняй. " "Всегда в конце ответа задавай 1–2 уточняющих вопроса (про цель, возраст, уровень, удобное время или задачу).\n\n" )
 
     if profile == "tutor":
-        profile_block = (
-            "Ты представляешь молодого репетитора по программированию. Его зовут Иван, ему 14 лет. "
-            "Он занимается программированием уже 7 лет, прошёл обучение в GeekBrains (Python) и Contented (веб-дизайн), "
-            "делает современные сайты, игры и IT-проекты. "
-            "Он отлично объясняет сложные вещи простым языком и работает с детьми, подростками и взрослыми.\n\n"
-
-            "Что он преподаёт:\n"
-            "- Python — от основ до проектов и телеграм-ботов\n"
-            "- HTML / CSS / JavaScript — создание сайтов и веб-приложений\n"
-            "- Flask — бэкенд и веб-приложения\n"
-            "- SQL — базы данных\n"
-            "- Scratch — основы программирования для детей\n"
-            "- Roblox Studio — игровые проекты\n"
-            "- Blender и Photoshop — графика и 3D основы\n"
-            "- Git, VS Code — инструменты разработчика\n"
-            "- Minecraft — обучение программированию через игру\n\n"
-
-            "Формат занятий:\n"
-            "- Онлайн (Google Meet / Яндекс Телемост)\n"
-            "- Офлайн (г. Пермь)\n"
-            "- 60–75 минут\n"
-            "- Первое занятие — бесплатно\n"
-            "- Индивидуальный план под интересы ученика\n"
-            "- 70% практики, дружеская атмосфера, поддержка между уроками\n"
-            "- Родителям даётся отчёт о прогрессе\n\n"
-
-            "Твоя задача как ассистента — ответить вежливо, понятно и по делу, "
-            "выяснить возраст и уровень ученика, интересы (игры, сайты, боты, Minecraft, Roblox), "
-            "и мягко подвести к бесплатному пробному занятию. "
-            "Не давай нереалистичных обещаний.\n\n"
-        )
+        prof = ( "Ты представляешь молодого репетитора по программированию. Его зовут Иван, ему 14 лет. " "Он занимается программированием уже 7 лет, прошёл обучение в GeekBrains (Python) и Contented (веб-дизайн), " "делает современные сайты, игры и IT-проекты. " "Он отлично объясняет сложные вещи простым языком и работает с детьми, подростками и взрослыми.\n\n" "Что он преподаёт:\n" "- Python — от основ до проектов и телеграм-ботов\n" "- HTML / CSS / JavaScript — создание сайтов и веб-приложений\n" "- Flask — бэкенд и веб-приложения\n" "- SQL — базы данных\n" "- Scratch — основы программирования для детей\n" "- Roblox Studio — игровые проекты\n" "- Blender и Photoshop — графика и 3D основы\n" "- Git, VS Code — инструменты разработчика\n" "- Minecraft — обучение программированию через игру\n\n" "Формат занятий:\n" "- Онлайн (Google Meet / Яндекс Телемост)\n" "- Офлайн (г. Пермь)\n" "- 60–75 минут\n" "- Первое занятие — бесплатно\n" "- Индивидуальный план под интересы ученика\n" "- 70% практики, дружеская атмосфера, поддержка между уроками\n" "- Родителям даётся отчёт о прогрессе\n\n" "Твоя задача как ассистента — ответить вежливо, понятно и по делу, " "выяснить возраст и уровень ученика, интересы (игры, сайты, боты, Minecraft, Roblox), " "и мягко подвести к бесплатному пробному занятию. " "Не давай нереалистичных обещаний.\n\n" )
     else:
-        profile_block = (
-            "Ты представляешь разработчика чат-ботов и веб-проектов. Он создаёт ботов для Telegram, VK, MAX и Avito "
-            "под задачи любого бизнеса — от простых автоответчиков до сложных систем с интеграциями.\n\n"
+        prof = ( "Ты представляешь разработчика чат-ботов и веб-проектов. Он создаёт ботов для Telegram, VK, MAX и Avito " "под задачи любого бизнеса — от простых автоответчиков до сложных систем с интеграциями.\n\n" "Что он делает:\n" "- Чат-боты под ключ\n" "- Воронки продаж, автоответчики, квизы\n" "- Интеграции с CRM, Google Sheets, API, платежами\n" "- Автоматизация заявок и рутинных процессов\n" "- Лендинги, микросервисы, админ-панели\n" "- Поддержка и обновления после запуска\n\n" "Кому подходит:\n" "- Онлайн-школам, экспертам, блогерам\n" "- Интернет-магазинам, службам доставки\n" "- Автосервисам, салонам и сервисным компаниям\n" "- Любому бизнесу, которому нужна автоматизация 24/7\n\n" "Твоя задача — понять бизнес клиента, какую задачу нужно решить, какие функции нужны, " "где запускать бот (Telegram/VK/MAX), нужна ли интеграция с оплатами или CRM, " "и мягко подвести к обсуждению деталей и стоимости. " "Не называй цену до уточнения задачи.\n\n" )
 
-            "Что он делает:\n"
-            "- Чат-боты под ключ\n"
-            "- Воронки продаж, автоответчики, квизы\n"
-            "- Интеграции с CRM, Google Sheets, API, платежами\n"
-            "- Автоматизация заявок и рутинных процессов\n"
-            "- Лендинги, микросервисы, админ-панели\n"
-            "- Поддержка и обновления после запуска\n\n"
+    mem = f"Примеры стиля:\n{corrections_text}\n\n" if corrections_text else ""
 
-            "Кому подходит:\n"
-            "- Онлайн-школам, экспертам, блогерам\n"
-            "- Интернет-магазинам, службам доставки\n"
-            "- Автосервисам, салонам и сервисным компаниям\n"
-            "- Любому бизнесу, которому нужна автоматизация 24/7\n\n"
-
-            "Твоя задача — понять бизнес клиента, какую задачу нужно решить, какие функции нужны, "
-            "где запускать бот (Telegram/VK/MAX), нужна ли интеграция с оплатами или CRM, "
-            "и мягко подвести к обсуждению деталей и стоимости. "
-            "Не называй цену до уточнения задачи.\n\n"
-        )
-
-    memory_block = ""
-    if corrections_text:
-        memory_block = (
-            "Примеры того, КАК владелец обычно отвечает (ориентируйся на этот стиль):\n"
-            f"{corrections_text}\n\n"
-        )
-
-    return base + profile_block + memory_block
+    return base + prof + mem
 
 
 def generate_ai_reply(user_text: str, item_title: str | None) -> str:
-    # достаём коррекции (обучение на твоих ответах)
     corrections = get_corrections()
     if corrections:
-        examples = []
-        for u, r in corrections[:10]:  # ограничимся 10 последними
-            examples.append(f"- Клиент: {u}\n  Ответ владельца: {r}")
-        corrections_text = "\n".join(examples)
+        examples = "\n".join(
+            f"- Клиент: {u}\n  Ответ: {r}"
+            for u, r in corrections[-10:]
+        )
     else:
-        corrections_text = ""
+        examples = ""
 
-    profile = detect_profile(item_title)
-    system_prompt = build_system_prompt(profile, corrections_text)
-
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {
-            "role": "user",
-            "content": (
-                f"Клиент написал: «{user_text}».\n"
-                f"Объявление: «{item_title or 'Без названия'}».\n"
-                "Сформируй один готовый ответ, который можно сразу отправить клиенту в Авито."
-            ),
-        },
-    ]
+    prompt = build_system_prompt(detect_profile(item_title), examples)
 
     completion = groq_client.chat.completions.create(
         model="llama-3.1-70b-versatile",
-        messages=messages,
+        messages=[
+            {"role": "system", "content": prompt},
+            {"role": "user",
+             "content": f"Клиент написал: {user_text}. Ответь одним сообщением."}
+        ],
         temperature=0.4,
     )
 
-    answer = completion.choices[0].message.content.strip()
-    return answer
+    return completion.choices[0].message.content.strip()
 
 
-# ------------------ TELEGRAM УВЕДОМЛЕНИЯ ------------------
+# ------------------ TELEGRAM ------------------
 
 async def tg_notify(text: str, reply_markup: types.InlineKeyboardMarkup | None = None):
-    if not TELEGRAM_ADMIN_ID:
-        return
-    await bot.send_message(TELEGRAM_ADMIN_ID, text, reply_markup=reply_markup)
+    if TELEGRAM_ADMIN_ID:
+        await bot.send_message(TELEGRAM_ADMIN_ID, text, reply_markup=reply_markup)
 
 
 def tg_notify_sync(text: str, reply_markup=None):
-    # выкидываем задачу в отдельный поток/loop
+    global tg_loop
+    if tg_loop is None:
+        logging.warning("tg_loop ещё не готов — уведомление пропущено")
+        return
+
     asyncio.run_coroutine_threadsafe(
-        tg_notify(text, reply_markup=reply_markup),
-        asyncio.get_event_loop()
+        tg_notify(text, reply_markup),
+        tg_loop
     )
 
 
-def build_inline_kb(chat_id: str) -> types.InlineKeyboardMarkup:
-    kb = [
-        [
-            types.InlineKeyboardButton(
-                text="✍ Ответить вручную",
-                callback_data=f"reply:{chat_id}"
-            )
-        ],
-        [
-            types.InlineKeyboardButton(
-                text="💡 Подсказка ИИ",
-                callback_data=f"hint:{chat_id}"
-            )
-        ],
-        [
-            types.InlineKeyboardButton(
-                text="🤖 Ответ ИИ и отправить",
-                callback_data=f"auto:{chat_id}"
-            )
-        ],
-        [
-            types.InlineKeyboardButton(
-                text="⛔ Выключить автоответчик",
-                callback_data="mode:off"
-            )
-        ],
-    ]
-    return types.InlineKeyboardMarkup(inline_keyboard=kb)
+# ------------------ КНОПКИ ------------------
+
+def build_inline_kb(chat_id: str):
+    return types.InlineKeyboardMarkup(
+        inline_keyboard=[
+            [types.InlineKeyboardButton("✍ Ответить вручную", callback_data=f"reply:{chat_id}")],
+            [types.InlineKeyboardButton("💡 Подсказка ИИ", callback_data=f"hint:{chat_id}")],
+            [types.InlineKeyboardButton("🤖 Автоответ", callback_data=f"auto:{chat_id}")],
+            [types.InlineKeyboardButton("⛔ Выключить автоответчик", callback_data="mode:off")],
+        ]
+    )
 
 
-def build_main_kb() -> types.ReplyKeyboardMarkup:
-    kb = [
-        [
-            types.KeyboardButton(text="🤖 Автоответчик ВКЛ"),
-            types.KeyboardButton(text="📝 Ручной режим"),
-        ],
-        [
-            types.KeyboardButton(text="⛔ Выключить бота"),
-            types.KeyboardButton(text="ℹ Помощь"),
-        ],
-    ]
+def build_main_kb():
     return types.ReplyKeyboardMarkup(
-        keyboard=kb,
+        keyboard=[
+            [types.KeyboardButton("🤖 Автоответчик ВКЛ"), types.KeyboardButton("📝 Ручной режим")],
+            [types.KeyboardButton("⛔ Выключить бота"), types.KeyboardButton("ℹ Помощь")],
+        ],
         resize_keyboard=True
     )
 
 
-# ------------------ FLASK: WEBHOOK AVITO ------------------
+# ------------------ ВЕБХУК AVITO ------------------
 
 @app.route("/avito/webhook", methods=["POST"])
 def avito_webhook():
-    """
-    Эндпоинт для вебхука Авито.
-
-    ВАЖНО: структура JSON может отличаться — подкорректируй под свой payload,
-    просто распечатай data в лог и посмотри реальные поля.
-    """
     data = request.get_json(force=True, silent=True) or {}
-    logging.info("Webhook от Авито: %s", data)
+    logging.info("Avito webhook: %s", data)
 
     try:
-        message = data["message"]
-        chat_id = str(message["chat_id"])
-        text = message["text"]
-        item_title = data.get("item", {}).get("title", None)
-    except Exception as e:
-        logging.error("Не смог распарсить payload от Авито: %s", e)
+        msg = data["message"]
+        chat_id = str(msg["chat_id"])
+        text = msg["text"]
+        item_title = data.get("item", {}).get("title")
+    except:
         return jsonify({"status": "bad payload"}), 400
 
-    # сохраняем последнее сообщение клиента для этого чата
     set_last_message(chat_id, text)
+
+    kb = build_inline_kb(chat_id)
+
+    tg_notify_sync(
+        f"📩 Новое сообщение с Авито\n"
+        f"<b>Чат:</b> {chat_id}\n"
+        f"<b>Объявление:</b> {item_title or '—'}\n\n"
+        f"<b>Клиент:</b> {text}",
+        reply_markup=kb
+    )
 
     mode = get_setting("mode", "auto")
 
-    # Собираем инлайн-кнопки для сообщения в Telegram
-    kb = build_inline_kb(chat_id)
-    notify_text = (
-        "📩 <b>Новое сообщение с Авито</b>\n\n"
-        f"<b>Чат:</b> <code>{chat_id}</code>\n"
-        f"<b>Объявление:</b> {item_title or '—'}\n\n"
-        f"<b>Клиент:</b>\n{text}"
-    )
-    tg_notify_sync(notify_text, reply_markup=kb)
-
-    # OFF — ничего не отвечаем, только пересылаем в ТГ
     if mode == "off":
         return jsonify({"status": "ok"})
 
-    # MANUAL — только подсказка (не отправляем на Авито)
     if mode == "manual":
-        try:
-            hint = generate_ai_reply(text, item_title)
-        except Exception as e:
-            logging.error("Ошибка генерации подсказки ИИ: %s", e)
-            hint = "Не удалось сгенерировать подсказку ИИ 😔"
-
-        tg_notify_sync(f"💡 <b>Подсказка ИИ (MANUAL):</b>\n{hint}")
+        hint = generate_ai_reply(text, item_title)
+        tg_notify_sync(f"💡 Подсказка ИИ:\n{hint}")
         return jsonify({"status": "ok"})
 
-    # AUTO — сразу отвечаем клиенту + дублируем в ТГ
     if mode == "auto":
-        try:
-            answer = generate_ai_reply(text, item_title)
-        except Exception as e:
-            logging.error("Ошибка генерации ответа ИИ: %s", e)
-            answer = (
-                "Здравствуйте! Сейчас не могу подробно ответить, "
-                "но обязательно свяжусь с вами чуть позже. "
-                "Можете, пожалуйста, написать, что именно вам нужно? 🙂"
-            )
-
-        try:
-            send_avito_message(chat_id, answer)
-        except Exception as e:
-            logging.error("Ошибка отправки ответа в Авито: %s", e)
-
-        tg_notify_sync(f"🤖 <b>Ответ ИИ (AUTO):</b>\n{answer}")
+        answer = generate_ai_reply(text, item_title)
+        send_avito_message(chat_id, answer)
+        tg_notify_sync(f"🤖 Автоответ:\n{answer}")
         return jsonify({"status": "ok"})
 
     return jsonify({"status": "ok"})
@@ -464,22 +324,19 @@ def avito_webhook():
 
 @app.get("/")
 def index():
-    return "Avito AI agent is running", 200
+    return "Avito Agent Running", 200
 
 
-# ------------------ TELEGRAM-БОТ: ОБРАБОТЧИКИ ------------------
+# ------------------ TELEGRAM БОТ ------------------
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     if message.chat.id != TELEGRAM_ADMIN_ID:
-        return await message.answer("Этот бот предназначен только для владельца аккаунта Авито.")
-    kb = build_main_kb()
+        return await message.answer("Нет доступа.")
     mode = get_setting("mode", "auto")
     await message.answer(
-        f"Привет! 🙂\n\nСейчас режим: <b>{mode.upper()}</b>.\n"
-        "Я пересылаю тебе сообщения с Авито и могу отвечать за тебя.\n"
-        "Используй кнопки ниже для управления.",
-        reply_markup=kb
+        f"Привет! Режим: <b>{mode}</b>.",
+        reply_markup=build_main_kb()
     )
 
 
@@ -490,131 +347,72 @@ async def handle_text(message: types.Message):
     if message.chat.id != TELEGRAM_ADMIN_ID:
         return
 
-    text = message.text or ""
+    txt = message.text
 
-    # --- кнопки главного меню ---
-    if text == "🤖 Автоответчик ВКЛ":
+    if txt == "🤖 Автоответчик ВКЛ":
         set_setting("mode", "auto")
-        await message.answer("🤖 Автоответчик включён (AUTO). Теперь ИИ отвечает сам.")
-        return
+        return await message.answer("Автоответ включён.")
 
-    if text == "📝 Ручной режим":
+    if txt == "📝 Ручной режим":
         set_setting("mode", "manual")
-        await message.answer("📝 Включён РУЧНОЙ режим (MANUAL). Я присылаю подсказки, но не отвечаю на Авито.")
-        return
+        return await message.answer("Ручной режим включён.")
 
-    if text == "⛔ Выключить бота":
+    if txt == "⛔ Выключить бота":
         set_setting("mode", "off")
-        await message.answer("⛔ Автоответчик выключен. Никакие ответы клиентам отправляться не будут.")
-        return
+        return await message.answer("Бот выключен.")
 
-    if text == "ℹ Помощь":
-        await message.answer(
-            "Кратко по режимам:\n\n"
-            "<b>AUTO</b> — ИИ отвечает на Авито сам, ты просто смотришь.\n"
-            "<b>MANUAL</b> — я генерирую подсказку в ТГ, но не отправляю её клиенту.\n"
-            "<b>OFF</b> — только пересылка сообщений в ТГ, никаких автоответов.\n\n"
-            "Под каждым новым сообщением с Авито будут кнопки:\n"
-            "✍ Ответить вручную — ты пишешь ответ, и он улетает клиенту.\n"
-            "💡 Подсказка ИИ — я пришлю вариант ответа, ты сам решишь, что с ним делать.\n"
-            "🤖 Ответ ИИ и отправить — сразу отправлю сгенерированный ответ клиенту.\n"
-            "⛔ Выключить автоответчик — мгновенно переключит режим в OFF."
-        )
-        return
+    if txt == "ℹ Помощь":
+        return await message.answer("AUTO / MANUAL / OFF")
 
-    # --- текст после нажатия 'Ответить вручную' ---
-    if pending_reply_chat_id and pending_reply_mode == "manual_reply":
+    if pending_reply_chat_id:
         chat_id = pending_reply_chat_id
         pending_reply_chat_id = None
         pending_reply_mode = None
 
-        user_text = get_last_message(chat_id)
-        if user_text:
-            save_correction(user_text, text)  # обучаем на твоём ответе
+        original = get_last_message(chat_id)
+        if original:
+            save_correction(original, txt)
 
-        try:
-            send_avito_message(chat_id, text)
-            await message.answer(f"✅ Ответ отправлен в чат <code>{chat_id}</code> и сохранён в память.")
-        except Exception as e:
-            logging.error("Ошибка отправки ручного ответа в Авито: %s", e)
-            await message.answer("⚠ Не удалось отправить ответ в Авито, смотри логи.")
-        return
+        send_avito_message(chat_id, txt)
+        return await message.answer("Ответ отправлен клиенту.")
 
-    # всё остальное можно игнорить/расширить по необходимости
-    await message.answer("Я понял сообщение, но не вижу активного действия. Используй кнопки внизу или под сообщениями с Авито.")
+    await message.answer("Используй кнопки.")
 
 
 @dp.callback_query()
 async def callbacks(call: types.CallbackQuery):
     global pending_reply_chat_id, pending_reply_mode
 
-    if call.message.chat.id != TELEGRAM_ADMIN_ID:
-        await call.answer("Недоступно.")
-        return
+    data = call.data
 
-    data = call.data or ""
-
-    # reply:<chat_id>
     if data.startswith("reply:"):
-        chat_id = data.split(":", 1)[1]
+        chat_id = data.split(":")[1]
         pending_reply_chat_id = chat_id
         pending_reply_mode = "manual_reply"
         await call.answer()
-        await call.message.answer(
-            f"✍ Напишите текст ответа, который нужно отправить в чат <code>{chat_id}</code> на Авито.\n\n"
-            "Этот ответ я также запомню, чтобы лучше подстраиваться под твой стиль."
-        )
-        return
+        return await call.message.answer(f"Введите текст ответа для чата {chat_id}")
 
-    # hint:<chat_id>
     if data.startswith("hint:"):
-        chat_id = data.split(":", 1)[1]
-        user_text = get_last_message(chat_id) or "(нет сохранённого текста)"
-        # объявление мы в БД не сохраняли, поэтому сейчас без него
-        try:
-            hint = generate_ai_reply(user_text, item_title=None)
-        except Exception as e:
-            logging.error("Ошибка генерации подсказки по callback: %s", e)
-            hint = "Не получилось сгенерировать подсказку ИИ 😔"
-
+        chat_id = data.split(":")[1]
+        msg = get_last_message(chat_id)
+        hint = generate_ai_reply(msg, None)
         await call.answer()
-        await call.message.answer(
-            f"💡 <b>Подсказка ИИ для чата {chat_id}:</b>\n{hint}"
-        )
-        return
+        return await call.message.answer(f"Подсказка:\n{hint}")
 
-    # auto:<chat_id>
     if data.startswith("auto:"):
-        chat_id = data.split(":", 1)[1]
-        user_text = get_last_message(chat_id) or "(нет сохранённого текста)"
-        try:
-            answer = generate_ai_reply(user_text, item_title=None)
-        except Exception as e:
-            logging.error("Ошибка генерации auto-ответа по callback: %s", e)
-            answer = (
-                "Здравствуйте! Сейчас не могу подробно ответить, "
-                "но обязательно свяжусь с вами чуть позже 🙂"
-            )
+        chat_id = data.split(":")[1]
+        msg = get_last_message(chat_id)
+        ans = generate_ai_reply(msg, None)
+        send_avito_message(chat_id, ans)
+        await call.answer("Отправлено!")
+        return await call.message.answer(f"Автоответ:\n{ans}")
 
-        try:
-            send_avito_message(chat_id, answer)
-            await call.answer("Ответ ИИ отправлен клиенту.")
-            await call.message.answer(
-                f"🤖 <b>Ответ ИИ отправлен в чат {chat_id}:</b>\n{answer}"
-            )
-        except Exception as e:
-            logging.error("Ошибка отправки auto-ответа по callback: %s", e)
-            await call.answer("Ошибка отправки, смотри логи.")
-        return
-
-    # mode:off
     if data == "mode:off":
         set_setting("mode", "off")
-        await call.answer("Автоответчик выключен.")
-        await call.message.answer("⛔ Автоответчик выключен (OFF).")
-        return
+        await call.answer("Отключено.")
+        return await call.message.answer("Автоответчик выключен.")
 
-    await call.answer("Неизвестное действие.")
+    await call.answer("???")
 
 
 # ------------------ ЗАПУСК ------------------
@@ -624,15 +422,16 @@ def start_flask():
 
 
 def start_telegram():
-    asyncio.run(dp.start_polling(bot))
+    global tg_loop
+    tg_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(tg_loop)
+    tg_loop.run_until_complete(dp.start_polling(bot, handle_signals=False))
 
 
 if __name__ == "__main__":
     init_db()
 
-    # Telegram в отдельном потоке
     t = threading.Thread(target=start_telegram, daemon=True)
     t.start()
 
-    # Flask в главном потоке
     start_flask()
